@@ -1,0 +1,138 @@
+// Prisma schema for the Company Repository (Engine 2).
+// Conceptual reference: DATA_MODEL.md. Guiding principle: Dataset > UI.
+// Everything is append-only and timestamped — snapshots are NEVER overwritten.
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../generated/client"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+/// Canonical lead lifecycle states (feedback loop).
+/// Detected → Qualified → Contacted → Meeting → Proposal → Won/Lost.
+enum LeadState {
+  Detected
+  Qualified
+  Contacted
+  Meeting
+  Proposal
+  Won
+  Lost
+}
+
+/// The central, single source of truth. Holds stable identity only;
+/// all volatile intelligence lives in linked append-only snapshots.
+model Company {
+  id        String   @id @default(uuid()) @db.Uuid
+  domain    String   @unique
+  name      String?
+  /// Set by the Enrichment Engine. Kept sector-agnostic (free-form, no hardcoded industry table).
+  sector    String?
+  createdAt DateTime @default(now())
+
+  auditSnapshots      AuditSnapshot[]
+  enrichmentSnapshots EnrichmentSnapshot[]
+  opportunities       Opportunity[]
+  scoreSnapshots      ScoreSnapshot[]
+  leadStateEvents     LeadStateEvent[]
+
+  @@index([sector])
+}
+
+/// One row per deterministic audit run (Audit Engine). Append-only.
+model AuditSnapshot {
+  id        String   @id @default(uuid()) @db.Uuid
+  companyId String   @db.Uuid
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// The 4 deterministic categories: SEO & Performance, UX & Responsive, Legal, Tech Stack.
+  results   Json
+  createdAt DateTime @default(now())
+
+  opportunities  Opportunity[]
+  scoreSnapshots ScoreSnapshot[]
+
+  @@index([companyId, createdAt])
+}
+
+/// One row per AI enrichment run (Enrichment Engine). Append-only.
+model EnrichmentSnapshot {
+  id           String   @id @default(uuid()) @db.Uuid
+  companyId    String   @db.Uuid
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// LLM + prompt version used, for traceability and reproducibility.
+  modelVersion String
+  /// Value proposition, target clients, apparent size, growth signals, etc.
+  data         Json
+  createdAt    DateTime @default(now())
+
+  opportunities  Opportunity[]
+  scoreSnapshots ScoreSnapshot[]
+
+  @@index([companyId, createdAt])
+}
+
+/// Concrete sellable need derived from an Audit + Enrichment snapshot
+/// (Opportunity Detection Engine). Append-only.
+model Opportunity {
+  id                   String              @id @default(uuid()) @db.Uuid
+  companyId            String              @db.Uuid
+  company              Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// Free-form category, e.g. "Website Redesign", "E-commerce Migration". Sector-agnostic.
+  category             String
+  /// 1–5, feeds the Opportunity Score (see SCORING.md).
+  severity             Int
+  /// 1–5, how sellable the opportunity is.
+  serviceValue         Int
+  /// Traceability links to the source snapshots that produced this opportunity.
+  auditSnapshotId      String?             @db.Uuid
+  auditSnapshot        AuditSnapshot?      @relation(fields: [auditSnapshotId], references: [id])
+  enrichmentSnapshotId String?             @db.Uuid
+  enrichmentSnapshot   EnrichmentSnapshot? @relation(fields: [enrichmentSnapshotId], references: [id])
+  createdAt            DateTime            @default(now())
+
+  @@index([companyId, createdAt])
+}
+
+/// One row each time scores are recomputed (Scoring Engine). Append-only.
+model ScoreSnapshot {
+  id        String  @id @default(uuid()) @db.Uuid
+  companyId String  @db.Uuid
+  company   Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  /// All 0–100.
+  dms       Int
+  ops       Int
+  bps       Int
+  priority  Int
+  /// Weight configuration version used to compute this snapshot.
+  scoreVersion String
+  /// Traceability to the exact upstream snapshots used (full reproducibility).
+  auditSnapshotId      String?             @db.Uuid
+  auditSnapshot        AuditSnapshot?      @relation(fields: [auditSnapshotId], references: [id])
+  enrichmentSnapshotId String?             @db.Uuid
+  enrichmentSnapshot   EnrichmentSnapshot? @relation(fields: [enrichmentSnapshotId], references: [id])
+  createdAt DateTime @default(now())
+
+  @@index([companyId, createdAt])
+  @@index([priority])
+}
+
+/// One row PER lifecycle transition (feedback-loop backbone). Never an
+/// overwritten status column — current state = most recent event.
+model LeadStateEvent {
+  id        String    @id @default(uuid()) @db.Uuid
+  companyId String    @db.Uuid
+  company   Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  state     LeadState
+  /// Optional free-form note about the transition.
+  note      String?
+  createdAt DateTime  @default(now())
+
+  // NOTE (Phase 3 / ADR-006): add `userId` (Clerk ID) to record WHO performed the transition.
+
+  @@index([companyId, createdAt])
+}
